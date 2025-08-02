@@ -16,6 +16,15 @@ use crate::logging::redactor::SensitiveDataRedactor;
 
 /// Initialize the logging system with the provided configuration
 pub fn init_logger(config: &LoggingConfig) -> Result<(), LoggingError> {
+    // Check if logging is disabled
+    if config.level.to_lowercase() == "off" {
+        // Initialize a minimal subscriber that filters out everything
+        tracing_subscriber::registry()
+            .with(EnvFilter::new("off"))
+            .init();
+        return Ok(());
+    }
+    
     // Parse log level
     let _level = parse_log_level(&config.level)?;
     
@@ -23,7 +32,9 @@ pub fn init_logger(config: &LoggingConfig) -> Result<(), LoggingError> {
     let env_filter = EnvFilter::new(format!("nomi_tools={}", config.level))
         .add_directive("sqlx=warn".parse().unwrap())
         .add_directive("reqwest=warn".parse().unwrap())
-        .add_directive("rustls=warn".parse().unwrap());
+        .add_directive("rustls=warn".parse().unwrap())
+        .add_directive("hyper=warn".parse().unwrap())
+        .add_directive("google_drive3=warn".parse().unwrap());
     
     // Create redactor
     let _redactor = SensitiveDataRedactor::new(&config.redaction_patterns);
@@ -143,12 +154,16 @@ pub fn init_logger(config: &LoggingConfig) -> Result<(), LoggingError> {
 /// Parse log level from string
 fn parse_log_level(level: &str) -> Result<Level, LoggingError> {
     match level.to_lowercase().as_str() {
-        "trace" => Ok(Level::TRACE),
-        "debug" => Ok(Level::DEBUG),
-        "info" => Ok(Level::INFO),
-        "warn" => Ok(Level::WARN),
-        "error" => Ok(Level::ERROR),
-        _ => Err(LoggingError::InvalidLogLevel(level.to_string())),
+        "trace" => Ok(Level::TRACE),  // Most verbose - shows everything including trace calls
+        "debug" => Ok(Level::DEBUG),  // Debug info for development
+        "info" => Ok(Level::INFO),    // General information (default)
+        "warn" => Ok(Level::WARN),    // Warnings only
+        "error" => Ok(Level::ERROR),  // Errors only
+        "off" => Ok(Level::ERROR),    // This shouldn't be reached due to early return above
+        _ => Err(LoggingError::InvalidLogLevel(format!(
+            "Invalid log level '{}'. Supported levels: off, error, warn, info, debug, trace", 
+            level
+        ))),
     }
 }
 

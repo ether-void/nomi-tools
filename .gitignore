@@ -1,1 +1,38 @@
 /target
+
+# Configuration files with secrets
+config.toml
+.env
+.env.*
+
+# Debug and log files
+debug.log
+debug.txt
+*.log
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Security sensitive files
+*.key
+*.pem
+*.p12
+*.pfx
+service-account*.json
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Backup files
+*.bak
+*.backup
+*~

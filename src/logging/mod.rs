@@ -12,37 +12,49 @@ use std::path::PathBuf;
 use serde::{Serialize, Deserialize};
 
 /// Logging configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    /// Log level (trace, debug, info, warn, error)
+    /// Log level (trace, debug, info, warn, error, off)
+    #[serde(default = "default_log_level")]
     pub level: String,
     
     /// Log format (json, pretty, compact)
+    #[serde(default)]
     pub format: LogFormat,
     
     /// Output destinations
+    #[serde(default = "default_outputs")]
     pub outputs: Vec<LogOutput>,
     
     /// Enable metrics collection
+    #[serde(default = "default_true")]
     pub enable_metrics: bool,
     
     /// Enable health monitoring
+    #[serde(default = "default_true")]
     pub enable_health: bool,
     
     /// Sensitive data redaction patterns
+    #[serde(default)]
     pub redaction_patterns: Vec<String>,
 }
 
 /// Log output format
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LogFormat {
     Json,      // Structured JSON logging
     Pretty,    // Human-readable format
     Compact,   // Compact single-line format
 }
 
+impl Default for LogFormat {
+    fn default() -> Self {
+        LogFormat::Pretty
+    }
+}
+
 /// Log output destination
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LogOutput {
     Console,
     File { path: PathBuf, rotate: bool },
@@ -52,11 +64,11 @@ pub enum LogOutput {
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
-            level: "info".to_string(),
-            format: LogFormat::Pretty,
-            outputs: vec![LogOutput::Console],
-            enable_metrics: true,
-            enable_health: true,
+            level: default_log_level(),
+            format: LogFormat::default(),
+            outputs: default_outputs(),
+            enable_metrics: default_true(),
+            enable_health: default_true(),
             redaction_patterns: vec![
                 r"session_token".to_string(),
                 r"csrf_token".to_string(),
@@ -67,6 +79,21 @@ impl Default for LoggingConfig {
             ],
         }
     }
+}
+
+/// Default log level
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+/// Default outputs
+fn default_outputs() -> Vec<LogOutput> {
+    vec![LogOutput::Console]
+}
+
+/// Default true value
+fn default_true() -> bool {
+    true
 }
 
 /// Initialize logging system

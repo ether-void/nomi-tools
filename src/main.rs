@@ -16,26 +16,14 @@ use logging::{LoggingConfig, init_logging};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize logging system with default configuration
-    // CLI args may override this later
-    let default_logging_config = LoggingConfig::default();
-    if let Err(e) = init_logging(&default_logging_config) {
-        eprintln!("Failed to initialize logging: {}", e);
-        // Continue without logging rather than fail completely
-    }
-    
-    tracing::info!("Nomi message sync tool starting");
-    
-    // Parse command line arguments
+    // Parse command line arguments first
     let args = CliArgs::parse_args();
     
-    // Execute the appropriate command
+    // Execute the appropriate command (logging will be initialized inside execute_command)
     if let Err(e) = execute_command(args).await {
-        tracing::error!(error = %e, "Command execution failed");
-        eprintln!("Error: {:#}", e);
+        eprintln!("ERROR nomi_tools: Command execution failed, error: {:#}", e);
         std::process::exit(1);
     }
     
-    tracing::info!("Nomi message sync tool completed successfully");
     Ok(())
 }

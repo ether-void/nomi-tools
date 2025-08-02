@@ -16,6 +16,7 @@ use crate::nomi::{HttpClient, NomiClient, Message};
 use crate::database::{DatabaseConnection, MessageRepository, MessageQuery};
 use crate::database::schema::SchemaManager;
 use crate::storage::{BackupOrchestrator, BackupPolicy, ExportConfig, GoogleDriveClient, UploadConfig};
+use chrono::Utc;
 
 /// Command execution context
 pub struct CommandContext {
@@ -663,9 +664,18 @@ pub async fn execute_command(args: CliArgs) -> Result<()> {
     args.validate()
         .map_err(|e| anyhow!("Invalid command line arguments: {}", e))?;
 
-    // Create command context
+    // Create command context and initialize logging with proper config
     let ctx = CommandContext::new(&args).await
         .context("Failed to initialize command context")?;
+    
+    // Initialize logging with the loaded config
+    use crate::logging::init_logging;
+    if let Err(e) = init_logging(&ctx.config.logging) {
+        eprintln!("Failed to initialize logging: {}", e);
+        // Continue without logging rather than fail completely
+    }
+    
+    tracing::info!("Nomi message sync tool starting");
 
     // Execute the appropriate command
     let result = match &args.command {
@@ -719,6 +729,7 @@ pub async fn execute_command(args: CliArgs) -> Result<()> {
         }
     }
 
+    tracing::info!("Nomi message sync tool completed successfully");
     Ok(())
 }
 

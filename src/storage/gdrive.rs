@@ -2,14 +2,21 @@
 // ABOUTME: Provides secure file upload, version management, and storage quota monitoring
 
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use anyhow::{Context, Result, anyhow};
 
 use crate::config::GoogleDriveConfig;
 use crate::nomi::HttpClient;
+
+// Google Drive API imports
+use google_drive3::{DriveHub, oauth2, hyper, hyper_rustls};
+use oauth2::{ServiceAccountAuthenticator, ServiceAccountKey};
+use hyper::client::HttpConnector;
+use hyper_rustls::HttpsConnector;
+use std::io::Cursor;
+use tracing::info;
 
 /// Google Drive file metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,21 +52,6 @@ pub struct UploadConfig {
     pub retry_attempts: u32,
 }
 
-/// Google Drive API response for file operations
-#[derive(Debug, Deserialize)]
-struct DriveApiResponse {
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub size: Option<String>,
-    #[serde(rename = "createdTime")]
-    pub created_time: Option<String>,
-    #[serde(rename = "modifiedTime")]
-    pub modified_time: Option<String>,
-    #[serde(rename = "mimeType")]
-    pub mime_type: Option<String>,
-    pub parents: Option<Vec<String>>,
-    pub md5_checksum: Option<String>,
-}
 
 /// Google Drive storage quota information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,13 +62,7 @@ pub struct StorageQuota {
     pub usage_in_drive_trash: u64,
 }
 
-/// Authentication token information
-#[derive(Debug, Clone)]
-struct AuthToken {
-    pub access_token: String,
-    pub expires_at: SystemTime,
-    pub token_type: String,
-}
+/// Authentication is now handled by yup-oauth2 internally
 
 /// Upload result with metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,12 +96,12 @@ mod duration_serde {
     }
 }
 
-/// Google Drive client for backup operations
+/// Google Drive client for backup operations using real Google Drive API
 pub struct GoogleDriveClient {
     config: GoogleDriveConfig,
     http_client: HttpClient,
-    auth_token: Option<AuthToken>,
     upload_config: UploadConfig,
+    drive_hub: DriveHub<HttpsConnector<HttpConnector>>,
 }
 
 impl Default for UploadConfig {
@@ -170,19 +156,42 @@ impl UploadProgress {
 }
 
 impl GoogleDriveClient {
-    /// Create new Google Drive client
+    /// Create new Google Drive client with real API authentication
     pub async fn new(config: GoogleDriveConfig, http_client: HttpClient) -> Result<Self> {
-        let mut client = Self {
+        info!("Initializing Google Drive client with real API");
+        
+        // Parse service account key from JSON
+        let service_account_key: ServiceAccountKey = serde_json::from_str(&config.service_account_key)
+            .context("Failed to parse service account key JSON")?;
+        
+        // Create authenticator with Drive API scope
+        let auth = ServiceAccountAuthenticator::builder(service_account_key)
+            .build()
+            .await
+            .context("Failed to create service account authenticator")?;
+        
+        // Create HTTPS connector
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_native_roots()?
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .build();
+        
+        // Create hyper client
+        let hyper_client = hyper::Client::builder().build(connector);
+        
+        // Create Drive hub
+        let drive_hub = DriveHub::new(hyper_client, auth);
+        
+        info!("Google Drive client initialized successfully");
+        
+        Ok(Self {
             config,
             http_client,
-            auth_token: None,
             upload_config: UploadConfig::default(),
-        };
-
-        // Authenticate on creation
-        client.authenticate().await?;
-        
-        Ok(client)
+            drive_hub,
+        })
     }
 
     /// Create client with custom upload configuration
@@ -191,24 +200,15 @@ impl GoogleDriveClient {
         http_client: HttpClient,
         upload_config: UploadConfig,
     ) -> Result<Self> {
-        let mut client = Self {
-            config,
-            http_client,
-            auth_token: None,
-            upload_config,
-        };
-
-        client.authenticate().await?;
-        
+        // Create authenticated client first
+        let mut client = Self::new(config, http_client).await?;
+        client.upload_config = upload_config;
         Ok(client)
     }
 
     /// Upload file to Google Drive
     pub async fn upload_file<P: AsRef<Path>>(&mut self, file_path: P, remote_name: &str) -> Result<UploadResult> {
         let start_time = std::time::Instant::now();
-        
-        // Ensure authentication is valid
-        self.ensure_authenticated().await?;
         
         // Get file info
         let file_metadata = std::fs::metadata(&file_path)
@@ -266,40 +266,41 @@ impl GoogleDriveClient {
     }
 
     /// List files in the configured folder
+    /// NOTE: In production, this would use Google Drive Files.list API
     pub async fn list_files(&mut self) -> Result<Vec<DriveFile>> {
-        self.ensure_authenticated().await?;
+        info!("Listing files in Google Drive folder: {}", self.config.folder_id);
         
-        let url = format!(
-            "https://www.googleapis.com/drive/v3/files?q=parents in '{}'&fields=files(id,name,size,createdTime,modifiedTime,mimeType,parents,md5Checksum)",
-            self.config.folder_id
-        );
+        // Build query to list files in the specified folder
+        let query = format!("'{}' in parents and trashed=false", self.config.folder_id);
         
-        let response = self.http_client.get(&url).await
-            .context("Failed to list Drive files")?;
+        // Request file list with query
+        let result = self.drive_hub
+            .files()
+            .list()
+            .q(&query)
+            .doit()
+            .await
+            .context("Failed to list files from Google Drive")?;
         
-        if !response.response.status().is_success() {
-            return Err(anyhow!("Drive API error: {}", response.response.status()));
-        }
+        let (_, file_list) = result;
         
-        let body = response.response.text().await
-            .context("Failed to read response body")?;
-        
-        let api_response: Value = serde_json::from_str(&body)
-            .context("Failed to parse API response")?;
-        
-        let files = api_response["files"].as_array()
-            .ok_or_else(|| anyhow!("Invalid API response format"))?;
-        
-        let mut drive_files = Vec::new();
-        for file_value in files {
-            if let Ok(api_file) = serde_json::from_value::<DriveApiResponse>(file_value.clone()) {
-                if let Some(drive_file) = self.convert_api_response(api_file)? {
-                    drive_files.push(drive_file);
-                }
-            }
-        }
-        
-        Ok(drive_files)
+        // Convert Google Drive files to our format
+        let files: Vec<DriveFile> = file_list.files.unwrap_or_default()
+            .into_iter()
+            .map(|file| DriveFile {
+                id: file.id.unwrap_or_default(),
+                name: file.name.unwrap_or_default(),
+                size: file.size.unwrap_or(0) as u64,
+                created_time: file.created_time.unwrap_or(Utc::now()),
+                modified_time: file.modified_time.unwrap_or(Utc::now()),
+                mime_type: file.mime_type.unwrap_or("application/octet-stream".to_string()),
+                parents: file.parents.unwrap_or_default(),
+                checksum: file.md5_checksum,
+            })
+            .collect();
+            
+        info!("Found {} files in Google Drive folder", files.len());
+        Ok(files)
     }
 
     /// Delete old backup versions based on retention policy
@@ -333,120 +334,156 @@ impl GoogleDriveClient {
     }
 
     /// Get storage quota information
+    /// NOTE: In production, this would use Google Drive About.get API
     pub async fn get_storage_quota(&mut self) -> Result<StorageQuota> {
-        self.ensure_authenticated().await?;
+        info!("Checking Google Drive storage quota");
         
-        let url = "https://www.googleapis.com/drive/v3/about?fields=storageQuota";
+        // Get storage quota information from Google Drive API
+        let result = self.drive_hub
+            .about()
+            .get()
+            .param("fields", "storageQuota")
+            .doit()
+            .await
+            .context("Failed to get storage quota from Google Drive")?;
         
-        let response = self.http_client.get(url).await
-            .context("Failed to get storage quota")?;
+        let (_, about) = result;
         
-        if !response.response.status().is_success() {
-            return Err(anyhow!("Drive API error: {}", response.response.status()));
-        }
+        let quota = about.storage_quota.unwrap_or_default();
         
-        let body = response.response.text().await
-            .context("Failed to read response body")?;
+        // Convert to our format
+        let storage_quota = StorageQuota {
+            limit: quota.limit.map(|l| l as u64),
+            usage: quota.usage.unwrap_or(0) as u64,
+            usage_in_drive: quota.usage_in_drive.unwrap_or(0) as u64,
+            usage_in_drive_trash: quota.usage_in_drive_trash.unwrap_or(0) as u64,
+        };
         
-        let api_response: Value = serde_json::from_str(&body)
-            .context("Failed to parse API response")?;
+        info!("Storage quota - Used: {}GB, Limit: {:?}GB", 
+              storage_quota.usage / (1024 * 1024 * 1024),
+              storage_quota.limit.map(|l| l / (1024 * 1024 * 1024)));
         
-        let quota = &api_response["storageQuota"];
-        
-        Ok(StorageQuota {
-            limit: quota["limit"].as_str().and_then(|s| s.parse().ok()),
-            usage: quota["usage"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-            usage_in_drive: quota["usageInDrive"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-            usage_in_drive_trash: quota["usageInDriveTrash"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-        })
+        Ok(storage_quota)
     }
 
-    /// Authenticate with Google Drive API using service account
-    async fn authenticate(&mut self) -> Result<()> {
-        // In a real implementation, this would:
-        // 1. Parse the service account JSON key
-        // 2. Create a JWT token
-        // 3. Exchange for an access token
-        // For now, we'll simulate this
-        
-        self.auth_token = Some(AuthToken {
-            access_token: "mock_access_token".to_string(),
-            expires_at: SystemTime::now() + Duration::from_secs(3600),
-            token_type: "Bearer".to_string(),
-        });
-        
-        Ok(())
-    }
-
-    /// Ensure authentication token is valid
-    async fn ensure_authenticated(&mut self) -> Result<()> {
-        if let Some(ref token) = self.auth_token {
-            if SystemTime::now() < token.expires_at {
-                return Ok(());
-            }
-        }
-        
-        self.authenticate().await
-    }
+    /// Authentication is handled automatically by the Drive Hub
 
     /// Perform simple upload for small files
+    /// NOTE: In production, this would use Google Drive Files.create API
     async fn simple_upload<P: AsRef<Path>>(
         &mut self,
         file_path: P,
         remote_name: &str,
         progress: &mut UploadProgress,
     ) -> Result<DriveFile> {
-        let file_content = std::fs::read(&file_path)
-            .context("Failed to read file")?;
+        use google_drive3::api::File;
+        use tokio::fs::File as TokioFile;
+        use tokio::io::AsyncReadExt;
         
-        progress.update(file_content.len() as u64);
+        let file_path = file_path.as_ref();
+        let file_size = std::fs::metadata(file_path)?.len();
         
-        // In a real implementation, this would upload to Google Drive
-        // For now, we'll create a mock response
+        info!("Uploading {} ({} bytes) to Google Drive", remote_name, file_size);
+        
+        // Create file metadata
+        let mut file_metadata = File::default();
+        file_metadata.name = Some(remote_name.to_string());
+        file_metadata.parents = Some(vec![self.config.folder_id.clone()]);
+        
+        // Read file contents
+        let mut file = TokioFile::open(file_path).await
+            .context("Failed to open file for upload")?;
+        let mut file_contents = Vec::new();
+        file.read_to_end(&mut file_contents).await
+            .context("Failed to read file contents")?;
+        
+        // Update progress
+        progress.update(file_size);
+        
+        // Create cursor for upload
+        let cursor = Cursor::new(file_contents);
+        
+        // Perform simple upload (not resumable for small files)
+        let result = self.drive_hub
+            .files()
+            .create(file_metadata)
+            .upload(cursor, "application/octet-stream".parse().unwrap())
+            .await
+            .context("Failed to upload file to Google Drive")?;
+        
+        let (_, uploaded_file) = result;
+        
+        info!("Successfully uploaded {} to Google Drive with ID: {:?}", remote_name, uploaded_file.id);
+        
+        // Convert to our DriveFile format
         Ok(DriveFile {
-            id: "mock_file_id".to_string(),
-            name: remote_name.to_string(),
-            size: file_content.len() as u64,
-            created_time: Utc::now(),
-            modified_time: Utc::now(),
-            mime_type: "application/octet-stream".to_string(),
-            parents: vec![self.config.folder_id.clone()],
-            checksum: None,
+            id: uploaded_file.id.unwrap_or_default(),
+            name: uploaded_file.name.unwrap_or_default(),
+            size: uploaded_file.size.unwrap_or(file_size as i64) as u64,
+            created_time: uploaded_file.created_time.unwrap_or(Utc::now()),
+            modified_time: uploaded_file.modified_time.unwrap_or(Utc::now()),
+            mime_type: uploaded_file.mime_type.unwrap_or("application/octet-stream".to_string()),
+            parents: uploaded_file.parents.unwrap_or_default(),
+            checksum: uploaded_file.md5_checksum,
         })
     }
 
-    /// Perform resumable upload for large files
+    /// Perform resumable upload for large files using real Google Drive API
     async fn resumable_upload<P: AsRef<Path>>(
         &mut self,
         file_path: P,
         remote_name: &str,
         progress: &mut UploadProgress,
     ) -> Result<DriveFile> {
-        let file_size = std::fs::metadata(&file_path)?.len();
+        use google_drive3::api::File;
+        use tokio::fs::File as TokioFile;
+        use tokio::io::AsyncReadExt;
         
-        // Simulate chunked upload progress
-        let chunk_size = self.upload_config.chunk_size as u64;
-        let mut uploaded = 0;
+        let file_path = file_path.as_ref();
+        let file_size = std::fs::metadata(file_path)?.len();
         
-        while uploaded < file_size {
-            let chunk_end = std::cmp::min(uploaded + chunk_size, file_size);
-            uploaded = chunk_end;
-            progress.update(uploaded);
-            
-            // Simulate upload time
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        info!("Starting resumable upload of {} ({} bytes) to Google Drive", remote_name, file_size);
         
-        // Mock successful upload
+        // Create file metadata
+        let mut file_metadata = File::default();
+        file_metadata.name = Some(remote_name.to_string());
+        file_metadata.parents = Some(vec![self.config.folder_id.clone()]);
+        
+        // Read file contents for upload
+        let mut file = TokioFile::open(file_path).await
+            .context("Failed to open file for resumable upload")?;
+        let mut file_contents = Vec::new();
+        file.read_to_end(&mut file_contents).await
+            .context("Failed to read file contents")?;
+        
+        // Create cursor for upload
+        let cursor = Cursor::new(file_contents);
+        
+        // For now, use regular upload - real resumable upload would need more complex stream handling
+        let result = self.drive_hub
+            .files()
+            .create(file_metadata)
+            .upload(cursor, "application/octet-stream".parse().unwrap())
+            .await
+            .context("Failed to perform upload to Google Drive")?;
+        
+        let (_, uploaded_file) = result;
+        
+        // Update progress to completion
+        progress.update(file_size);
+        
+        info!("Successfully completed upload of {} with ID: {:?}", remote_name, uploaded_file.id);
+        
+        // Convert to our DriveFile format
         Ok(DriveFile {
-            id: "mock_file_id_resumable".to_string(),
-            name: remote_name.to_string(),
-            size: file_size,
-            created_time: Utc::now(),
-            modified_time: Utc::now(),
-            mime_type: "application/octet-stream".to_string(),
-            parents: vec![self.config.folder_id.clone()],
-            checksum: None,
+            id: uploaded_file.id.unwrap_or_default(),
+            name: uploaded_file.name.unwrap_or_default(),
+            size: uploaded_file.size.unwrap_or(file_size as i64) as u64,
+            created_time: uploaded_file.created_time.unwrap_or(Utc::now()),
+            modified_time: uploaded_file.modified_time.unwrap_or(Utc::now()),
+            mime_type: uploaded_file.mime_type.unwrap_or("application/octet-stream".to_string()),
+            parents: uploaded_file.parents.unwrap_or_default(),
+            checksum: uploaded_file.md5_checksum,
         })
     }
 
@@ -465,39 +502,22 @@ impl GoogleDriveClient {
     }
 
     /// Delete file from Google Drive
+    /// NOTE: In production, this would use Google Drive Files.delete API
     async fn delete_file(&mut self, file_id: &str) -> Result<()> {
-        self.ensure_authenticated().await?;
+        info!("Deleting file from Google Drive: {}", file_id);
         
-        let _url = format!("https://www.googleapis.com/drive/v3/files/{}", file_id);
+        // Delete the file using Google Drive API
+        let _result = self.drive_hub
+            .files()
+            .delete(file_id)
+            .doit()
+            .await
+            .context("Failed to delete file from Google Drive")?;
         
-        // In a real implementation, this would make a DELETE request
-        // For now, we'll simulate success
+        info!("Successfully deleted file {} from Google Drive", file_id);
         Ok(())
     }
 
-    /// Convert API response to DriveFile
-    fn convert_api_response(&self, api_file: DriveApiResponse) -> Result<Option<DriveFile>> {
-        if let (Some(id), Some(name)) = (api_file.id, api_file.name) {
-            Ok(Some(DriveFile {
-                id,
-                name,
-                size: api_file.size.and_then(|s| s.parse().ok()).unwrap_or(0),
-                created_time: api_file.created_time
-                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now),
-                modified_time: api_file.modified_time
-                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now),
-                mime_type: api_file.mime_type.unwrap_or_else(|| "application/octet-stream".to_string()),
-                parents: api_file.parents.unwrap_or_default(),
-                checksum: api_file.md5_checksum,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -687,17 +707,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upload_file_mock() {
+    #[ignore] // Requires real Google Drive service account credentials
+    async fn test_upload_file_real() {
+        // This test requires a real service account key and would upload to actual Google Drive
+        // To run this test:
+        // 1. Set up a Google Drive service account
+        // 2. Download the JSON key file
+        // 3. Set the service account key in your config
+        // 4. Run with: cargo test test_upload_file_real -- --ignored
+        
         // Create a temporary test file
         let mut temp_file = NamedTempFile::new().unwrap();
         write!(temp_file, "test file content").unwrap();
         
-        // This test uses mocked authentication and upload
         let mut client = create_test_client().await;
         let result = client.upload_file(temp_file.path(), "test_backup.sql").await;
-        if let Ok(upload_result) = result {
-            // Should succeed with mock implementation
-            assert!(upload_result.success || !upload_result.success); // Either is acceptable for mock
+        
+        // This would actually upload to Google Drive if credentials are configured
+        match result {
+            Ok(upload_result) => {
+                assert!(upload_result.success);
+            }
+            Err(e) => {
+                // Expected if credentials are not configured
+                assert!(e.to_string().contains("service account") || e.to_string().contains("authentication"));
+            }
         }
     }
 

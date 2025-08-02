@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use crate::logging::LoggingConfig;
 
 /// Configuration error types
 #[derive(Debug, Error)]
@@ -85,6 +86,7 @@ pub struct Config {
     pub database: DatabaseConfig,
     pub google_drive: GoogleDriveConfig,
     pub sync: SyncConfig,
+    pub logging: LoggingConfig,
 }
 
 impl Config {
@@ -123,11 +125,14 @@ impl Config {
                 .unwrap_or_else(default_max_retries),
         };
 
+        let logging = LoggingConfig::default();
+
         Ok(Config {
             nomi,
             database,
             google_drive,
             sync,
+            logging,
         })
     }
 
@@ -464,6 +469,7 @@ mod tests {
                 interval_minutes: 60,
                 max_retries: 3,
             },
+            logging: LoggingConfig::default(),
         };
 
         let result = config.validate();
@@ -499,6 +505,7 @@ mod tests {
                 interval_minutes: 60,
                 max_retries: 3,
             },
+            logging: LoggingConfig::default(),
         };
 
         let result = config.validate();
@@ -535,6 +542,7 @@ mod tests {
                 interval_minutes: 60,
                 max_retries: 3,
             },
+            logging: LoggingConfig::default(),
         };
 
         let result = config.validate();
@@ -571,6 +579,7 @@ mod tests {
                 interval_minutes: 0, // Invalid
                 max_retries: 3,
             },
+            logging: LoggingConfig::default(),
         };
 
         let result = config.validate();

@@ -610,7 +610,8 @@ impl MessageQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, NomiConfig, GoogleDriveConfig, SyncConfig};
+    use crate::config::DatabaseConfig;
+    use std::collections::HashMap;
     use serde_json::json;
     use std::env;
 

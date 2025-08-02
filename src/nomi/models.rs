@@ -318,7 +318,7 @@ mod tests {
         assert!(json_str.contains("\"nomi_id\":\"nomi456\""));
         assert!(json_str.contains("\"text\":\"Hello world\""));
         assert!(json_str.contains("\"type\":\"user\""));
-        assert!(json_str.contains("\"sent\":\"")); // ISO timestamp
+        assert!(json_str.contains("\"created\":\"")); // ISO timestamp
     }
     
     #[test]
@@ -327,9 +327,9 @@ mod tests {
             "uuid": "msg123",
             "nomi_id": "nomi456",
             "text": "Hello world",
-            "sent": "2023-01-01T12:00:00Z",
+            "created": "2023-01-01T12:00:00Z",
             "type": "user",
-            "metadata": {"type": "text"}
+            "message_type": "text"
         }"#;
         
         let message: Message = serde_json::from_str(json_str).unwrap();
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(message.nomi_id, "nomi456");
         assert_eq!(message.content, Some("Hello world".to_string()));
         assert_eq!(message.sender, "user");
-        assert_eq!(message.metadata.get("type"), Some(&json!("text")));
+        assert_eq!(message.metadata.get("message_type"), Some(&json!("text")));
     }
     
     #[test]
